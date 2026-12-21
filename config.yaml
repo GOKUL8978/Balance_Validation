@@ -1,0 +1,155 @@
+# ======================= BAI2 Current-Day Balance Automation =======================
+excel:
+  input_file: TestData.xlsx
+  sheet: TestData
+  output_dir: results
+  bai_columns: 20               # BAI_1 ... BAI_20
+  result_column: Result
+
+file_drop:
+  s_drive_folder: 'S:\QA\BAI2\Inbound'            # network drive the bank system polls
+  filename_template: "BAI2.QATEST.{date}.{timestamp}.txt"   # date=YYYYMMDD, timestamp=HHMMSSmmm (unique)
+  sender_id: QATEST
+  receiver_id: BANK
+  originator_id: QATEST
+  currency: USD
+  amount_style: decimal         # decimal -> 832.98   |  implied -> 83298 (strict BAI2 implied decimals)
+  max_accounts_per_file: 500    # large rounds are split into several files of this many accounts
+  file_mode: per_round          # per_round = ONE file with all accounts of a round (per processing window) | per_account
+  include_opening_summary: true # write 03-record status codes 010/040 using opening balances read from DynamoDB
+
+# ---- WHICH VALIDATION POINTS TO VERIFY (true / false) ----
+# A test-data sheet can override these per test case with optional columns (Y / N):
+#   Verify_S3   Verify_Transaction   Verify_Balance
+validations:
+  s3_file_present: true         # S3 bucket: is the BAI2 file there?
+  transaction_present: true     # Transactions table: is the transaction (account + TypeCode + amount) there?
+  balance_control: true         # Balance Control table: are the balance columns correct?
+
+# A BAI_n cell holding only the BAI code (e.g. 165) gets a random amount automatically.
+# (Optional: 165:RANDOM(10,500) = custom range, 165:832.98 = fixed amount.)
+random_amount:
+  min: 1.00
+  max: 5000.00
+  seed: null                    # null = new seed every run (printed in report); or pass --seed N to reproduce
+
+# Parallelism: DynamoDB / S3 reads are done by this many worker threads (raise for hundreds of accounts)
+scale:
+  max_workers: 16
+
+report:
+  checkpoint_every_round: true  # false = write the report only at the end (faster for thousands of transactions)
+  field_detail: all             # all = balance-field tables for every transaction | failures = only for failed ones (big runs)
+  thousands_separator: false    # false = amounts shown like 89999.32 / 8823232.23 (as stored); true = 89,999.32
+  show_rows: true               # show the ENTIRE row(s) read from DynamoDB (Transactions row, Balance Control before/after)
+
+# Optional per Processing_Window overrides (key = value in sheet's Processing_Window column)
+processing_windows:
+  W1: { drop_subfolder: "" }
+  W2: { drop_subfolder: "" }
+
+aws:
+  region: us-east-1
+  profile: null                 # null -> default credential chain / env vars / SSO
+  max_attempts: 10              # adaptive retry on DynamoDB throttling
+  max_pool_connections: 50      # keep >= scale.max_workers
+
+s3:
+  bucket: my-qa-bucket
+  prefix: inbound/bai2/         # may contain {date} -> YYYYMMDD; the narrower the prefix, the faster the poll
+  match: exact                  # exact = file name must equal the object name | contains = name anywhere in the key
+  poll_seconds: 30
+  timeout_seconds: 900          # bank pick-up takes ~5 min; allow headroom
+
+dynamodb:
+  poll_seconds: 30
+  timeout_seconds: 600          # wait for the tables to reflect a round
+  tolerance: 0.005              # allowed difference for amounts
+
+  # ---- BALANCE CONTROL table: one item per account. Amounts are plain decimals WITHOUT commas, e.g. 89999.32 or 8823232.23
+  #      (stored as numbers or text - both are read correctly)
+  balance_control:
+    table: AccountBalances                          # <-- EDIT
+    mode: query                                     # query | get_item
+    key_condition: "accountNumber = :acct"          # <-- query by accountNumber
+    values:                                         # {Sheet Column} placeholders are substituted
+      ":acct": { value: "{Account No}", type: S }
+    scan_index_forward: false   # newest item first when the table has a sort key
+    limit: 1
+    # get_item mode instead:  key: { accountNumber: { value: "{Account No}", type: S } }
+
+  # ---- TRANSACTIONS table: one item per BAI 16 record. Queried by accountNumber, then matched on TypeCode + amount
+  transactions:
+    table: AccountTransactions                      # <-- EDIT
+    key_condition: "accountNumber = :acct"
+    values:
+      ":acct": { value: "{Account No}", type: S }
+    # Optional server-side filter (placeholders: {Type Code}, {Amount Stored} e.g. 78895, {Amount} e.g. 788.95):
+    # filter_expression: "TypeCode = :code AND amount = :amt"
+    # (and add to values:  ":code": { value: "{Type Code}", type: S }   ":amt": { value: "{Amount Stored}", type: S })
+    attributes:                 # column names in the Transactions table
+      account: accountNumber
+      bai_code: TypeCode
+      amount: amount
+      business_date: null       # set a column name to also require "today" (prefix match on business_date_format)
+      file_name: null           # e.g. sourceFileName -> also match the generated file name
+    business_date_format: "%Y-%m-%d"
+    # Amount in this table has 2 implied decimals and no decimal point:  78895 = 788.95
+    amount_scale: 100
+    amount_width: 0             # 9 if the digits are zero-padded (000078895); 0 = no padding
+    amount_tolerance: 0.005
+
+# ---- BALANCE CONTROL columns that are read and validated -------------------------------------------------
+#   key / attribute : column name in the Balance Control table (the key is also the name used in formulas)
+#   sheet_column    : header the tool fills in the test-data sheet and shows in the report   code = BAI status code
+#   validate        : true = verified, false = only read     kind: amount (default) | count | date
+# ORDER MATTERS only for readability: formulas that use exp_<key> are resolved automatically.
+attribute_map:
+  - { key: businessDate,             attribute: businessDate,            sheet_column: "Business Date",                   validate: true, kind: date, date_format: "%Y-%m-%d" }
+  - { key: openingLedgerBalance,     attribute: openingLedgerBalance,    sheet_column: "Opening Ledger Balance (010)",    validate: true }
+  - { key: openingAvailableBalance,  attribute: openingAvailableBalance, sheet_column: "Opening Available Balance (040)", validate: true }
+  - { key: totalCredits,             attribute: totalCredits,            sheet_column: "Total Credits (100)",             validate: true }
+  - { key: totalACHCredits,          attribute: totalACHCredits,         sheet_column: "Total ACH Credits (140)",         validate: true }
+  - { key: totalDebits,              attribute: totalDebits,             sheet_column: "Total Debits (400)",              validate: true }
+  - { key: totalACHDebits,           attribute: totalACHDebits,          sheet_column: "Total ACH Debits (450)",          validate: true }
+  - { key: achCreditItemCount,       attribute: achCreditItemCount,      sheet_column: "ACH Credit Item Count",           validate: true, kind: count }
+  - { key: achDebitItemCount,        attribute: achDebitItemCount,       sheet_column: "ACH Debit Item Count",            validate: true, kind: count }
+  - { key: creditItemCount,          attribute: creditItemCount,         sheet_column: "Credit Item Count",              validate: true, kind: count }   # all credit items
+  - { key: debitItemCount,           attribute: debitItemCount,          sheet_column: "Debit Item Count",                validate: true, kind: count }
+  - { key: currentLedgerBalance,     attribute: currentLedgerBalance,    sheet_column: "Current Ledger Balance (030)",    validate: true }
+  - { key: currentAvailableBalance,  attribute: currentAvailableBalance, sheet_column: "Current Available Balance (060)", validate: true }
+
+# BAI transaction type code classification (EDIT to match your bank's code list)
+bai_codes:
+  "108": { type: credit }
+  "142": { type: credit, ach: true }
+  "165": { type: credit, ach: true }      # optional per-code random range: min: 10, max: 2000
+  "175": { type: credit }
+  "195": { type: credit }
+  "451": { type: debit,  ach: true }
+  "455": { type: debit,  ach: true }
+  "475": { type: debit }
+  "495": { type: debit }
+  "698": { type: debit }
+
+# ---- BALANCE FORMULAS: expected value of each validated column AFTER the transaction ----
+# Variables:
+#   pre_<key>   value in Balance Control BEFORE the transaction        act_<key>  value AFTER (read from the table)
+#   exp_<key>   expected value of another column (calculated here)     e.g. exp_totalCredits
+#   credits, debits, ach_credits, ach_debits   amount of THIS transaction in that bucket (0 if not applicable)
+#   credit_count, debit_count, ach_credit_count, ach_debit_count   1 if this transaction is that kind, else 0
+#   amount, net (= credits - debits), bai_<code>
+# Functions: max, min, abs, round.   Per-test-case override: add sheet column "Formula_<key>".
+formulas:
+  openingLedgerBalance:     "pre_openingLedgerBalance"                 # 010 does not change intraday
+  openingAvailableBalance:  "pre_openingAvailableBalance"              # 040 does not change intraday
+  totalCredits:             "pre_totalCredits + credits"               # 100
+  totalACHCredits:          "pre_totalACHCredits + ach_credits"        # 140
+  totalDebits:              "pre_totalDebits + debits"                 # 400
+  totalACHDebits:           "pre_totalACHDebits + ach_debits"          # 450
+  achCreditItemCount:       "pre_achCreditItemCount + ach_credit_count"
+  achDebitItemCount:        "pre_achDebitItemCount + ach_debit_count"
+  creditItemCount:          "pre_creditItemCount + credit_count"       # all credit items
+  debitItemCount:           "pre_debitItemCount + debit_count"
+  currentLedgerBalance:     "exp_openingLedgerBalance + exp_totalCredits - exp_totalDebits"       # 030 = 010 + 100 - 400
+  currentAvailableBalance:  "exp_openingAvailableBalance + exp_totalCredits - exp_totalDebits"    # 060 = 040 + 100 - 400
