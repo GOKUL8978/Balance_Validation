@@ -31,7 +31,24 @@ def client(aws_cfg, name):
 
 
 def session(aws_cfg):
-    return boto3.Session(profile_name=aws_cfg.get("profile"), region_name=aws_cfg["region"])
+    return boto3.Session(profile_name=(aws_cfg.get("profile") or "").strip() or None, region_name=aws_cfg["region"])
+
+
+def check_credentials(aws_cfg):
+    """Fail fast with a clear message when the AWS (SSO) login is missing or expired. Needs no IAM permissions."""
+    prof = aws_cfg.get("profile")
+    try:
+        ident = session(aws_cfg).client("sts").get_caller_identity()
+    except Exception as e:
+        if type(e).__name__ == "ProfileNotFound":
+            names = boto3.Session().available_profiles
+            raise SystemExit(f"\nAWS profile '{prof}' (config.yaml -> aws.profile) was not found on this machine.\n"
+                             f"  Profiles available here: {', '.join(names) if names else '(none - run: aws configure sso)'}\n"
+                             "  -> copy one of these names EXACTLY (case matters) into aws.profile, or set it to null and use:  set AWS_PROFILE=<name>\n"
+                             "  -> profiles live in %USERPROFILE%\\.aws\\config (Windows) or ~/.aws/config (Mac/Linux)\n")
+        hint = f"aws sso login --profile {prof}" if prof else "aws sso login   (and set aws.profile in config.yaml)"
+        raise SystemExit(f"\nAWS login problem ({type(e).__name__}): {e}\n  -> sign in again with:  {hint}\n")
+    return ident["Account"], ident["Arn"]
 
 
 class S3Checker:
@@ -143,15 +160,22 @@ class TransactionReader:
 
     def _items(self, row, extra=None):
         c, ctx = self.cfg, {**row, **(extra or {})}
-        kw = dict(TableName=c["table"], KeyConditionExpression=c["key_condition"],
+        kw = dict(TableName=c["table"],
                   ExpressionAttributeValues={k: {v["type"]: fill(v["value"], ctx)} for k, v in c["values"].items()})
+        scan = c.get("mode", "query") == "scan"                 # scan: no key condition, the filter does the matching
+        if not scan:
+            kw["KeyConditionExpression"] = c["key_condition"]
+            if c.get("index_name"):
+                kw["IndexName"] = c["index_name"]
+        elif not c.get("filter_expression"):
+            raise ValueError("dynamodb.transactions: mode scan needs a filter_expression (else every account's rows match)")
         if c.get("filter_expression"):
             kw["FilterExpression"] = c["filter_expression"]
         if c.get("expression_attribute_names"):
             kw["ExpressionAttributeNames"] = c["expression_attribute_names"]
         out = []
         while True:                                            # follow pagination
-            r = self.c.query(**kw)
+            r = (self.c.scan if scan else self.c.query)(**kw)
             out += [{k: self.de.deserialize(v) for k, v in it.items()} for it in r.get("Items", [])]
             if "LastEvaluatedKey" not in r:
                 return out
