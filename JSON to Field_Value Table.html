@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>JSON to Field/Value Table</title>
+<meta name="claude:search" content="A tool that converts pasted JSON into a styled two-column table of fields and values. A person pastes JSON, sees the table, and copies it to paste into a Word document at a fixed width. Also known as a JSON table converter or JSON viewer.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{--bg:#f5f6f8;--card:#fff;--text:#1d2433;--muted:#667085;--line:#d9dde5;--accent:#1f4e79;--accent-text:#fff;--input:#fff;
+box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#14171c;--card:#1d222b;--text:#e8ebf0;--muted:#9aa3b2;--line:#323a47;--accent:#5b9bd5;--accent-text:#0e1620;--input:#14171c}}
+:root[data-theme="dark"]{--bg:#14171c;--card:#1d222b;--text:#e8ebf0;--muted:#9aa3b2;--line:#323a47;--accent:#5b9bd5;--accent-text:#0e1620;--input:#14171c}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;line-height:1.45}
+main{max-width:860px;margin:0 auto;padding:20px 16px 40px}
+h1{font-size:1.4rem;margin:0 0 4px}
+p.sub{margin:0 0 16px;color:var(--muted);font-size:.92rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:16px}
+label{font-weight:600;font-size:.9rem;display:block;margin-bottom:6px}
+textarea{width:100%;min-height:200px;resize:vertical;border:1px solid var(--line);border-radius:8px;padding:10px;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;background:var(--input);color:var(--text)}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:10px}
+button{border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:8px;padding:9px 14px;font-size:.92rem;cursor:pointer}
+button.primary{background:var(--accent);color:var(--accent-text);border-color:var(--accent);font-weight:600}
+button:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.chk{display:flex;gap:6px;align-items:center;font-size:.9rem;font-weight:400;margin:0}
+#msg{font-size:.88rem;min-height:1.2em;margin-top:8px}
+#msg.err{color:#c0392b}#msg.ok{color:#1e8e4e}
+.preview{background:#fff;border-radius:8px;border:1px solid var(--line);padding:12px;overflow-x:auto}
+.empty{color:var(--muted);font-size:.92rem}
+</style>
+</head>
+<body>
+<main>
+<h1>JSON to Field/Value Table</h1>
+<p class="sub">Paste JSON, convert it, then copy the table straight into Word. The copied table has a fixed width that fits a standard page.</p>
+
+<div class="card">
+<label for="src">JSON input</label>
+<textarea id="src" spellcheck="false" placeholder='{"name":"Asha","address":{"city":"Chennai"}}'></textarea>
+<div class="row">
+<button class="primary" id="go">Convert to table</button>
+<button id="sample">Load sample</button>
+<button id="clear">Clear</button>
+<label class="chk"><input type="checkbox" id="flat" checked> Flatten nested fields (address.city)</label>
+</div>
+<div id="msg" role="status"></div>
+</div>
+
+<div class="card">
+<div class="row" style="margin-top:0;justify-content:space-between">
+<label style="margin:0">Table preview</label>
+<div class="row" style="margin:0">
+<button class="primary" id="copy" disabled>Copy table for Word</button>
+<button id="copytxt" disabled>Copy as text</button>
+</div>
+</div>
+<div class="row" style="margin-top:8px"><label class="chk">Font size
+<select id="fs"><option value="10">10 pt</option><option value="11" selected>11 pt</option><option value="12">12 pt</option></select></label>
+<label class="chk">Field column
+<select id="fw"><option value="170">Narrow</option><option value="210" selected>Medium</option><option value="270">Wide</option></select></label></div>
+<div class="preview" id="out" style="margin-top:10px"><span class="empty">Your table will appear here.</span></div>
+</div>
+</main>
+
+<script>
+(function(){
+var $=function(i){return document.getElementById(i)};
+var rows=[],TOTAL=624; // 6.5in at 96dpi, fits a default Word page
+var SAMPLE={name:"Asha Raman",active:true,age:29,email:"asha@example.com",address:{street:"12 Beach Road",city:"Chennai",pin:"600001"},skills:["Python","SQL"],projects:[{title:"Dashboard",status:"Done"},{title:"API",status:"In progress"}],notes:null};
+
+function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}
+function scalar(v){return v===null?"null":typeof v==="string"?v:String(v)}
+function flatten(v,path,out,flat){
+  if(v!==null&&typeof v==="object"){
+    var keys=Array.isArray(v)?v.map(function(_,i){return i}):Object.keys(v);
+    if(!keys.length){out.push([path||"(root)",Array.isArray(v)?"[]":"{}"]);return}
+    if(!flat&&path){out.push([path,JSON.stringify(v,null,2)]);return}
+    keys.forEach(function(k){
+      var p=Array.isArray(v)?path+"["+k+"]":(path?path+".":"")+k;
+      flatten(v[k],p,out,flat);
+    });
+  }else out.push([path||"(root)",scalar(v)]);
+}
+function build(){
+  var fs=+$("fs").value,fw=+$("fw").value,vw=TOTAL-fw;
+  var base="font-family:Calibri,Arial,sans-serif;font-size:"+fs+"pt;color:#1d2433;border:1px solid #b8c0cc;padding:5px 8px;vertical-align:top;word-wrap:break-word;overflow-wrap:anywhere;";
+  var h='<table width="'+TOTAL+'" cellpadding="0" cellspacing="0" border="1" style="width:'+TOTAL+'px;table-layout:fixed;border-collapse:collapse;border:1px solid #b8c0cc;">';
+  h+='<colgroup><col width="'+fw+'" style="width:'+fw+'px"><col width="'+vw+'" style="width:'+vw+'px"></colgroup>';
+  h+='<thead><tr><th width="'+fw+'" align="left" style="'+base+'width:'+fw+'px;background:#1f4e79;color:#ffffff;font-weight:bold;text-align:left;">Field</th><th width="'+vw+'" align="left" style="'+base+'width:'+vw+'px;background:#1f4e79;color:#ffffff;font-weight:bold;text-align:left;">Value</th></tr></thead><tbody>';
+  rows.forEach(function(r,i){
+    var bg=i%2?"#eef3f9":"#ffffff";
+    h+='<tr><td width="'+fw+'" style="'+base+'width:'+fw+'px;background:'+bg+';font-weight:bold;">'+esc(r[0])+'</td><td width="'+vw+'" style="'+base+'width:'+vw+'px;background:'+bg+';white-space:pre-wrap;">'+esc(r[1])+'</td></tr>';
+  });
+  return h+'</tbody></table>';
+}
+function render(){
+  if(!rows.length)return;
+  $("out").innerHTML=build();
+}
+function msg(t,c){var m=$("msg");m.textContent=t;m.className=c||""}
+function convert(){
+  var t=$("src").value.trim();
+  if(!t){msg("Paste some JSON first.","err");return}
+  var data;
+  try{data=JSON.parse(t)}catch(e){msg("Invalid JSON: "+e.message,"err");return}
+  rows=[];flatten(data,"",rows,$("flat").checked);
+  render();
+  $("copy").disabled=$("copytxt").disabled=!rows.length;
+  msg(rows.length+" row"+(rows.length===1?"":"s")+" created.","ok");
+}
+function fallbackCopy(){
+  var el=$("out"),r=document.createRange();r.selectNodeContents(el);
+  var s=getSelection();s.removeAllRanges();s.addRange(r);
+  var ok=false;try{ok=document.execCommand("copy")}catch(e){}
+  return ok;
+}
+function copyTable(){
+  if(!rows.length)return;
+  var html=build(),text=rows.map(function(r){return r[0]+"\t"+r[1].replace(/\s*\n\s*/g," ")}).join("\n");
+  var done=function(){msg("Table copied. Paste it into Word with Ctrl+V (or Cmd+V).","ok")};
+  var fail=function(){msg("Copy was blocked. The table is selected: press Ctrl+C (Cmd+C), then paste into Word.","err")};
+  if(navigator.clipboard&&window.ClipboardItem){
+    navigator.clipboard.write([new ClipboardItem({"text/html":new Blob([html],{type:"text/html"}),"text/plain":new Blob([text],{type:"text/plain"})})])
+      .then(done).catch(function(){fallbackCopy()?done():fail()});
+  }else fallbackCopy()?done():fail();
+}
+function copyText(){
+  var text=rows.map(function(r){return r[0]+"\t"+r[1].replace(/\s*\n\s*/g," ")}).join("\n");
+  var ok=function(){msg("Copied as tab-separated text.","ok")};
+  if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(text).then(ok).catch(function(){msg("Copy was blocked by the browser.","err")});
+  else msg("Copy was blocked by the browser.","err");
+}
+$("go").onclick=convert;
+$("copy").onclick=copyTable;
+$("copytxt").onclick=copyText;
+$("sample").onclick=function(){$("src").value=JSON.stringify(SAMPLE,null,2);convert()};
+$("clear").onclick=function(){$("src").value="";rows=[];$("out").innerHTML='<span class="empty">Your table will appear here.</span>';$("copy").disabled=$("copytxt").disabled=true;msg("")};
+["fs","fw"].forEach(function(i){$(i).onchange=render});
+$("flat").onchange=function(){if($("src").value.trim())convert()};
+})();
+</script>
+</body>
+</html>
